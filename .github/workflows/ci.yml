@@ -7,7 +7,7 @@ on:
     branches: [development, main]
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +20,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # No linter or test suite is configured yet; this is a basic sanity check
-      # that the source at least compiles.
+      # No linter or test suite configured yet; this is a compile-time sanity check.
       - name: Compile check
         run: python -m py_compile server.py

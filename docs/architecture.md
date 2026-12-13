@@ -1,40 +1,29 @@
 # Architecture
 
-## Overview
+`server.py` is a single-file MCP server (streamable-http transport, via the
+`mcp` package's `MCPServer`) that proxies calls to a Nextcloud instance.
 
-`server.py` is a single-file MCP server built with `mcp.server.mcpserver.MCPServer`. It
-exposes the Umami analytics REST API as MCP tools so an MCP client can query website stats
-without talking to Umami directly.
+## Layers
 
-## Auth flow
+- **Files**: WebDAV (`PROPFIND`, `GET`, `PUT`, `DELETE`, `MKCOL`, `MOVE`) under
+  `/remote.php/dav/files/{user}/`, plus the unified search OCS endpoint and
+  the file-sharing OCS API.
+- **Calendars**: CalDAV under `/remote.php/dav/calendars/{user}/`. Events and
+  tasks (VTODO) are built/parsed with `vobject`. `list_events` uses a
+  server-side `calendar-query` with `c:expand` so recurring events come back
+  as individual occurrences.
+- **Address books**: CardDAV under `/remote.php/dav/addressbooks/users/{user}/`,
+  contacts as vCards via `vobject`.
+- **Talk**: Nextcloud Talk's OCS Spreed API (`/ocs/v2.php/apps/spreed/api/`)
+  for listing conversations and reading/sending chat messages.
 
-- On first request, `_login()` POSTs credentials to `UMAMI_HOST/api/auth/login` and caches
-  the returned bearer token in the module-level `_token` variable, guarded by `_token_lock`.
-- `_request()` attaches the cached token to every call. On a `401`, it re-logs in once and
-  retries the request before giving up.
+All Nextcloud calls use HTTP Basic auth (`NEXTCLOUD_USERNAME` /
+`NEXTCLOUD_PASSWORD`) through a short-lived `httpx.Client` per request
+(`_client()`).
 
-## Tools
+## Adding a tool
 
-| Tool | Umami endpoint | Notes |
-|---|---|---|
-| `list_websites` | `GET /websites` | Includes websites from owned teams. |
-| `list_teams` | `GET /teams` | Teams/organizations the account belongs to. |
-| `list_team_websites` | `GET /teams/{id}/websites` | Websites in a team the account is a member (not owner) of. |
-| `get_website_stats` | `GET /websites/{id}/stats` | Pageviews, visitors, visits, bounces, time. |
-| `get_pageviews` | `GET /websites/{id}/pageviews` | Timeseries; `unit` is `hour`/`day`/`month`. |
-| `get_metrics` | `GET /websites/{id}/metrics` | `metric_type` restricted to `METRIC_TYPES`. |
-| `get_active_visitors` | `GET /websites/{id}/active` | Real-time visitor count. |
-
-Dates are accepted as ISO date/datetime strings or raw millisecond epochs, normalized by
-`_to_ms`.
-
-## Transport
-
-Runs as `streamable-http` via `mcp.run(...)`, bound to `BIND_HOST`/`BIND_PORT`
-(defaults `127.0.0.1:8083`).
-
-## Deployment
-
-Currently started via Nixpacks (`nixpacks.toml`: `python server.py`). This has not yet been
-brought in line with the standard LXC/VPS + systemd + authenticated update-endpoint setup
-(see root `LESSONS.md`); no systemd unit, update script, or update endpoint exist yet.
+Add a function decorated with `@mcp.tool()`; its docstring becomes the tool
+description shown to the agent. Keep request/response shaping (XML/vCard/
+iCalendar parsing) in a private helper near the existing `_parse_*` /
+`_summarize_*` functions so tools stay thin.
