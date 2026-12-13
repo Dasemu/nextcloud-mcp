@@ -8,7 +8,7 @@ Talk) as tools for an MCP-compatible AI agent. Single file: `server.py`.
 - Install: `pip install -r requirements.txt`
 - Run: `python server.py` (reads `NEXTCLOUD_HOST`, `NEXTCLOUD_USERNAME`,
   `NEXTCLOUD_PASSWORD` from the environment; see `.env.example`)
-- Test: none yet.
+- Test: `python -m unittest discover -s tests` (stdlib unittest, HTTP mocked with `httpx.MockTransport`).
 - Lint: none yet.
 - Build: none (no packaging step; Nixpacks runs `python server.py` directly,
   see `nixpacks.toml`).
@@ -24,11 +24,8 @@ See [`docs/architecture.md`](docs/architecture.md).
   tools that use them.
 
 ## Workflow quirks
-- No `development` branch yet; branch from `main`, PR into `main` directly
-  until `development` is created.
-- No automated tests or linter are configured yet (no pytest/ruff/flake8 in
-  `requirements.txt`). CI only runs `python -m py_compile server.py` as a
-  sanity check.
+- No linter is configured yet. CI runs `python -m py_compile server.py` and the
+  unit tests.
 
 ## Deployment
 See [`docs/deployment.md`](docs/deployment.md). Currently deployed via
