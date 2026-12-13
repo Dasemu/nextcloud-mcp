@@ -1,34 +1,41 @@
 # CLAUDE.md
 
 ## Overview
-MCP server exposing Umami analytics (pageviews, metrics, active visitors) as tools over
-streamable-HTTP, for use by MCP clients (e.g. Claude).
+MCP server exposing a Nextcloud instance (files, calendars, address books,
+Talk) as tools for an MCP-compatible AI agent. Single file: `server.py`.
 
 ## Commands
-- Dev: `python server.py` (reads `UMAMI_HOST`, `UMAMI_USERNAME`, `UMAMI_PASSWORD` from env; see `.env.example`)
 - Install: `pip install -r requirements.txt`
-- Test: no test suite yet
-- Lint: no linter configured yet
-- Build: none (plain Python, run directly; `nixpacks.toml` defines the start command for Nixpacks-based hosting)
+- Run: `python server.py` (reads `NEXTCLOUD_HOST`, `NEXTCLOUD_USERNAME`,
+  `NEXTCLOUD_PASSWORD` from the environment; see `.env.example`)
+- Test: none yet.
+- Lint: none yet.
+- Build: none (no packaging step; Nixpacks runs `python server.py` directly,
+  see `nixpacks.toml`).
+- Sanity check: `python -m py_compile server.py`
 
 ## Architecture
-Single-file server (`server.py`) built on `mcp.server.mcpserver.MCPServer`. Logs into the
-Umami API on first request, caches the bearer token in memory, and re-authenticates once on
-a 401. Each `@mcp.tool()` function wraps one Umami REST endpoint. See `docs/` for more.
+See [`docs/architecture.md`](docs/architecture.md).
 
 ## Conventions
-- Keep all tools as thin wrappers around the Umami API; push validation (e.g. `metric_type`)
-  into the tool function, not into `_request`.
-- Dates/times accepted from callers are ISO strings or raw millisecond epochs (`_to_ms`).
+- One `@mcp.tool()` function per Nextcloud operation; docstring = tool
+  description shown to the agent.
+- Parsing/formatting helpers are private (`_`-prefixed) and live near the
+  tools that use them.
 
 ## Workflow quirks
-- No tests or linter are set up; CI only compiles the source as a sanity check.
+- No `development` branch yet; branch from `main`, PR into `main` directly
+  until `development` is created.
+- No automated tests or linter are configured yet (no pytest/ruff/flake8 in
+  `requirements.txt`). CI only runs `python -m py_compile server.py` as a
+  sanity check.
 
 ## Deployment
-Currently started via Nixpacks (`nixpacks.toml` → `python server.py`). This does not yet
-follow the standard LXC/VPS + systemd + authenticated update-endpoint setup described in the
-`web-deploy` skill; see `LESSONS.md`.
+See [`docs/deployment.md`](docs/deployment.md). Currently deployed via
+Nixpacks, not the org's standard LXC/VPS + systemd setup.
 
 ## Gotchas
-- `UMAMI_HOST`, `UMAMI_USERNAME`, `UMAMI_PASSWORD` are required; the process raises on import
-  if any is missing (no defaults).
+- `NEXTCLOUD_HOST`, `NEXTCLOUD_USERNAME`, `NEXTCLOUD_PASSWORD` are required
+  env vars; the process raises `KeyError` on import if any is missing.
+- Recurring calendar events are expanded server-side (`c:expand`) in
+  `list_events`, so each occurrence is a separate item, unlike `get_event`.
