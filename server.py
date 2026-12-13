@@ -1,3 +1,5 @@
+import base64
+import mimetypes
 import os
 import uuid
 import xml.etree.ElementTree as ET
@@ -14,6 +16,7 @@ NC_USER = os.environ["NEXTCLOUD_USERNAME"]
 NC_PASS = os.environ["NEXTCLOUD_PASSWORD"]
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("BIND_PORT", "8082"))
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "200"))
 
 DAV_ROOT = f"{NC_HOST}/remote.php/dav/files/{quote(NC_USER)}/"
 CALDAV_ROOT = f"{NC_HOST}/remote.php/dav/calendars/{quote(NC_USER)}/"
@@ -233,12 +236,76 @@ def read_file(path: str, max_bytes: int = 2_000_000) -> str:
 
 
 @mcp.tool()
-def write_file(path: str, content: str) -> str:
-    """Create or overwrite a text file in Nextcloud."""
+def write_file(path: str, content: str, create_folders: bool = False) -> str:
+    """Create or overwrite a text file in Nextcloud. With create_folders=true, missing
+    parent folders are created first. For binary files use upload_file."""
     with _client() as c:
+        if create_folders:
+            _ensure_parents(c, path)
         r = c.put(_dav_url(path), content=content.encode("utf-8"))
         r.raise_for_status()
         return f"Wrote {len(content)} chars to {path}"
+
+
+def _ensure_parents(c: httpx.Client, path: str) -> None:
+    """Create the missing parent folders of path (MKCOL answers 405 when one exists)."""
+    parts = [p for p in path.strip("/").split("/")[:-1] if p]
+    for i in range(1, len(parts) + 1):
+        r = c.request("MKCOL", _dav_url("/".join(parts[:i])))
+        if r.status_code not in (201, 405):
+            r.raise_for_status()
+
+
+@mcp.tool()
+def upload_file(path: str, source_url: str | None = None, base64_content: str | None = None,
+                content_type: str | None = None, create_folders: bool = True) -> dict:
+    """Upload a binary file (image, video, PDF...) to Nextcloud. Pass source_url (an
+    http(s) URL the server downloads, e.g. a signed publicUrl from an image or video
+    generator) or base64_content for small files. Parent folders are created unless
+    create_folders=false. Use create_share_link to get a public link afterwards."""
+    if bool(source_url) == bool(base64_content):
+        raise ValueError("Pass exactly one of source_url or base64_content")
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    if source_url:
+        if not source_url.lower().startswith(("http://", "https://")):
+            raise ValueError("source_url must be http(s)")
+        with httpx.Client(timeout=300.0, follow_redirects=True) as d:
+            with d.stream("GET", source_url) as r:
+                r.raise_for_status()
+                chunks, size = [], 0
+                for chunk in r.iter_bytes():
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError(f"File exceeds MAX_UPLOAD_MB ({MAX_UPLOAD_MB} MB)")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                content_type = content_type or r.headers.get("content-type", "").split(";")[0] or None
+    else:
+        data = base64.b64decode(base64_content)
+        if len(data) > limit:
+            raise ValueError(f"File exceeds MAX_UPLOAD_MB ({MAX_UPLOAD_MB} MB)")
+    content_type = content_type or mimetypes.guess_type(path)[0] or "application/octet-stream"
+    with httpx.Client(auth=(NC_USER, NC_PASS), timeout=300.0) as c:
+        if create_folders:
+            _ensure_parents(c, path)
+        r = c.put(_dav_url(path), content=data, headers={"Content-Type": content_type})
+        r.raise_for_status()
+    return {"path": "/" + path.strip("/"), "size": len(data), "content_type": content_type}
+
+
+@mcp.tool()
+def download_file(path: str, max_bytes: int = 5_000_000) -> dict:
+    """Download any file (also binary) from Nextcloud as base64 with its content type.
+    Fails for files larger than max_bytes; for big files use create_share_link and
+    pass its direct_url to the tool that needs the file."""
+    with _client() as c:
+        r = c.get(_dav_url(path))
+        r.raise_for_status()
+    if len(r.content) > max_bytes:
+        raise ValueError(f"File exceeds max_bytes ({len(r.content)} > {max_bytes})")
+    ctype = r.headers.get("content-type", "").split(";")[0] or mimetypes.guess_type(path)[0]
+    return {"path": path, "content_type": ctype, "size": len(r.content),
+            "base64": base64.b64encode(r.content).decode("ascii")}
 
 
 @mcp.tool()
@@ -284,7 +351,8 @@ def search_files(term: str, limit: int = 20) -> list[dict]:
 
 @mcp.tool()
 def create_share_link(path: str, password: str | None = None, expire_date: str | None = None) -> dict:
-    """Create a public read-only share link for a file or folder. expire_date format: YYYY-MM-DD."""
+    """Create a public read-only share link for a file or folder. expire_date format:
+    YYYY-MM-DD. For a file, direct_url downloads the file itself (no Nextcloud page)."""
     payload = {"path": path, "shareType": 3, "permissions": 1}
     if password:
         payload["password"] = password
@@ -295,7 +363,11 @@ def create_share_link(path: str, password: str | None = None, expire_date: str |
                     data=payload, headers=OCS_HEADERS)
         r.raise_for_status()
         share = r.json()["ocs"]["data"]
-        return {"url": share.get("url"), "id": share.get("id"), "path": share.get("path")}
+        url = share.get("url")
+        # For a shared file, <url>/download serves the bytes directly, which is what
+        # publishing tools (Instagram, ads, email attachments) need.
+        return {"url": url, "direct_url": f"{url}/download" if url else None,
+                "id": share.get("id"), "path": share.get("path")}
 
 
 @mcp.tool()
