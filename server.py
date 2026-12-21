@@ -264,15 +264,24 @@ def _ensure_parents(c: httpx.Client, path: str) -> None:
 
 @mcp.tool()
 def upload_file(path: str, source_url: str | None = None, base64_content: str | None = None,
-                content_type: str | None = None, create_folders: bool = True) -> dict:
+                content_type: str | None = None, create_folders: bool = True,
+                upload_id: str | None = None) -> dict:
     """Upload a binary file (image, video, PDF...) to Nextcloud. Pass source_url (an
     http(s) URL the server downloads, e.g. a signed publicUrl from an image or video
-    generator) or base64_content for small files. Parent folders are created unless
-    create_folders=false. Use create_share_link to get a public link afterwards."""
-    if bool(source_url) == bool(base64_content):
-        raise ValueError("Pass exactly one of source_url or base64_content")
+    generator), base64_content for small files, or upload_id of a file you PUT to the URL
+    from create_upload_url (best for local files; works without MCP file transfer support).
+    Parent folders are created unless create_folders=false. Use create_share_link to get a
+    public link afterwards."""
+    if sum(bool(x) for x in (source_url, base64_content, upload_id)) != 1:
+        raise ValueError("Pass exactly one of source_url, base64_content or upload_id")
     limit = int(MAX_UPLOAD_MB * 1024 * 1024)
-    if source_url:
+    if upload_id:
+        staged = files.take_upload(upload_id)
+        try:
+            data = staged.read_bytes()
+        finally:
+            files.discard(staged)
+    elif source_url:
         if not source_url.lower().startswith(("http://", "https://")):
             raise ValueError("source_url must be http(s)")
         with httpx.Client(timeout=300.0, follow_redirects=True) as d:
@@ -297,6 +306,45 @@ def upload_file(path: str, source_url: str | None = None, base64_content: str | 
         r = c.put(_dav_url(path), content=data, headers={"Content-Type": content_type})
         r.raise_for_status()
     return {"path": "/" + path.strip("/"), "size": len(data), "content_type": content_type}
+
+
+@mcp.tool()
+def create_upload_url() -> dict:
+    """Get a one-shot URL (valid for an hour, up to MAX_UPLOAD_MB) to which a local file is
+    sent with a plain HTTP PUT, e.g. `curl -sf -X PUT --data-binary @report.pdf '<upload_url>'`,
+    without passing the bytes through the chat. Then call upload_file with the returned
+    upload_id. Works with any client that can run curl or send an HTTP PUT; no MCP file
+    transfer support or connector approval needed."""
+    try:
+        return files.reserve_upload(int(MAX_UPLOAD_MB * 1024 * 1024))
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
+
+
+@mcp.tool()
+def get_download_url(path: str) -> dict:
+    """Get a one-hour download URL for a Nextcloud file, served by this MCP server (no
+    Nextcloud login needed), e.g. to `curl -O` it or open it in a browser. No base64 and no
+    MCP file transfer support needed. For a permanent public link use create_share_link."""
+    import tempfile
+    from pathlib import Path
+    try:
+        with _client() as c:
+            with c.stream("GET", _dav_url(path)) as r:
+                r.raise_for_status()
+                ctype = r.headers.get("content-type", "").split(";")[0] or mimetypes.guess_type(path)[0] or "application/octet-stream"
+                limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+                size = 0
+                with tempfile.NamedTemporaryFile(dir=files.directory, delete=False) as tmp:
+                    for chunk in r.iter_bytes():
+                        size += len(chunk)
+                        if size > limit:
+                            Path(tmp.name).unlink(missing_ok=True)
+                            raise ValueError(f"File exceeds MAX_UPLOAD_MB ({MAX_UPLOAD_MB} MB)")
+                        tmp.write(chunk)
+        return files.stage_download_link(Path(tmp.name), os.path.basename(path.rstrip("/")) or "file", ctype)
+    except FileTransferError as e:
+        raise ValueError(str(e)) from e
 
 
 @mcp.tool()

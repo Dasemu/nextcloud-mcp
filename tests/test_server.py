@@ -104,3 +104,29 @@ class UploadedFileTests(unittest.TestCase):
             put = [s for s in self.seen if s[0] == "PUT"][-1]
             self.assertEqual((put[3], put[4]), (b"%PDF", "application/pdf"))
             self.assertFalse(staged.exists())
+
+
+class LinkUploadTests(unittest.TestCase):
+    patch = FileTests.patch
+
+    def setUp(self):
+        self.seen = []
+
+    def test_upload_file_takes_an_upload_id(self):
+        import tempfile
+        from pathlib import Path
+
+        import file_transfer as ft
+
+        os.environ["MCP_PUBLIC_URL"] = "https://mcp.example.com/mcp/nc"
+        with tempfile.TemporaryDirectory() as tmp:
+            server.files = ft.FileStore(directory=Path(tmp))
+            info = server.create_upload_url()
+            self.assertTrue(info["upload_url"].startswith("https://mcp.example.com/mcp/nc/files/"))
+            (Path(tmp) / f"up-{info['upload_id']}").write_bytes(b"data")
+            server.files.uploads[info["upload_id"]].received = True
+            with self.patch(lambda r: httpx.Response(201)):
+                out = server.upload_file("/Docs/a.bin", upload_id=info["upload_id"])
+            self.assertEqual(out["size"], 4)
+            put = [s for s in self.seen if s[0] == "PUT"][-1]
+            self.assertEqual(put[3], b"data")
