@@ -8,8 +8,11 @@ from urllib.parse import quote, unquote, urljoin
 
 import httpx
 import vobject
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
+from mcp_types import CallToolResult
 from vobject.icalendar import utc as ICAL_UTC
+
+from file_transfer import FileStore, FileTransferError, FilesExtension, mark_file_argument, refusal
 
 NC_HOST = os.environ["NEXTCLOUD_HOST"].rstrip("/")
 NC_USER = os.environ["NEXTCLOUD_USERNAME"]
@@ -29,7 +32,9 @@ DAV_NS = "{DAV:}"
 CALDAV_NS = "{urn:ietf:params:xml:ns:caldav}"
 CARDDAV_NS = "{urn:ietf:params:xml:ns:carddav}"
 
-mcp = MCPServer("nextcloud")
+files = FileStore()
+mcp = MCPServer("nextcloud", extensions=[FilesExtension()])
+files.register_routes(mcp)
 
 
 def _client() -> httpx.Client:
@@ -292,6 +297,66 @@ def upload_file(path: str, source_url: str | None = None, base64_content: str | 
         r = c.put(_dav_url(path), content=data, headers={"Content-Type": content_type})
         r.raise_for_status()
     return {"path": "/" + path.strip("/"), "size": len(data), "content_type": content_type}
+
+
+@mcp.tool()
+def save_uploaded_file(path: str, file: dict, ctx: Context, create_folders: bool = True):
+    """Save a file the user attached in Claude to Nextcloud at `path` (the file name is not
+    appended: pass the full target path). Needs a client with MCP file upload support;
+    otherwise use upload_file with source_url or base64_content. Parent folders are created
+    unless create_folders=false."""
+    arguments = {"path": path, "file": file, "create_folders": create_folders}
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    try:
+        if ctx.request_state is None:
+            pending = files.request_upload(ctx, "save_uploaded_file", arguments, max_size=limit)
+            if pending is not None:
+                return pending
+            data_path = None  # empty file: nothing to stage
+        else:
+            data_path = files.finish_upload(ctx, "save_uploaded_file", arguments)
+        try:
+            content = data_path.read_bytes() if data_path else b""
+            content_type = file.get("mimeType")
+            if not content_type or content_type == "application/octet-stream":
+                content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            with httpx.Client(auth=(NC_USER, NC_PASS), timeout=300.0) as c:
+                if create_folders:
+                    _ensure_parents(c, path)
+                r = c.put(_dav_url(path), content=content, headers={"Content-Type": content_type})
+                r.raise_for_status()
+        finally:
+            if data_path:
+                files.discard(data_path)
+    except FileTransferError as e:
+        return refusal(str(e))
+    return f"Saved {len(content)} bytes to /{path.strip('/')}"
+
+
+@mcp.tool()
+def fetch_file(path: str, ctx: Context) -> CallToolResult:
+    """Hand a Nextcloud file to the user as a file download in Claude (MCP file transfer),
+    without base64. Needs a client with MCP file download support; otherwise use
+    download_file or create_share_link."""
+    import tempfile
+    from pathlib import Path
+    try:
+        with _client() as c:
+            with c.stream("GET", _dav_url(path)) as r:
+                r.raise_for_status()
+                ctype = r.headers.get("content-type", "").split(";")[0] or mimetypes.guess_type(path)[0] or "application/octet-stream"
+                limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+                size = 0
+                with tempfile.NamedTemporaryFile(dir=files.directory, delete=False) as tmp:
+                    for chunk in r.iter_bytes():
+                        size += len(chunk)
+                        if size > limit:
+                            Path(tmp.name).unlink(missing_ok=True)
+                            return refusal(f"File exceeds MAX_UPLOAD_MB ({MAX_UPLOAD_MB} MB)")
+                        tmp.write(chunk)
+        return files.offer_download(ctx, Path(tmp.name), os.path.basename(path.rstrip("/")) or "file", ctype)
+    except FileTransferError as e:
+        return refusal(str(e))
 
 
 @mcp.tool()
@@ -747,6 +812,10 @@ def send_talk_message(token: str, message: str) -> dict:
         r.raise_for_status()
     data = r.json()["ocs"]["data"]
     return {"id": data.get("id"), "timestamp": data.get("timestamp")}
+
+
+mark_file_argument(mcp, "save_uploaded_file", "file", max_size=int(MAX_UPLOAD_MB * 1024 * 1024),
+                   description="The file to save.")
 
 
 if __name__ == "__main__":
