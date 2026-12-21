@@ -38,3 +38,11 @@ iCalendar parsing) in a private helper near the existing `_parse_*` /
 - `GET`/`PUT /files/<id>` are the only HTTP routes of the server besides `/mcp`. The id is the credential (random, single use for uploads, one hour). remote-mcp-manager forwards exactly that path.
 - Config: `MCP_PUBLIC_URL` (set by the manager; use the public `https://host` of the server when running standalone) and optional `FILE_STAGING_DIR` (default `$TMPDIR/mcp-files`). Staged files are deleted after use or after an hour.
 - Claude only transfers files for connectors added from its Connectors Directory whose file hosts Anthropic approved.
+
+### Link-based transfers (no extension, no approval)
+
+Claude only uses the extension above for connectors from its directory with approved hosts. For every other client the same staging area works with plain URLs:
+
+- `create_upload_url()` returns a one-shot `upload_url` (valid an hour, up to `MAX_UPLOAD_MB`) and an `upload_id`. The caller sends the file with `curl -sf -X PUT --data-binary @FILE '<upload_url>'` (Claude Code, or a sandbox that may reach the host) and then calls `upload_file(path, upload_id=...)`.
+- `get_download_url(path)` stages a Nextcloud file and returns a one-hour `download_url` to `curl -O` or open in a browser.
+- Both rely on `MCP_PUBLIC_URL` (the manager injects it) and the manager's `/mcp/<slug>/files/<id>` route; the random id is the credential.
