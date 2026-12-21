@@ -14,8 +14,9 @@ from vobject.icalendar import utc as ICAL_UTC
 NC_HOST = os.environ["NEXTCLOUD_HOST"].rstrip("/")
 NC_USER = os.environ["NEXTCLOUD_USERNAME"]
 NC_PASS = os.environ["NEXTCLOUD_PASSWORD"]
-BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
-BIND_PORT = int(os.environ.get("BIND_PORT", "8082"))
+# remote-mcp-manager injects HOST/PORT; BIND_HOST/BIND_PORT remain for standalone runs.
+BIND_HOST = os.environ.get("HOST") or os.environ.get("BIND_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("PORT") or os.environ.get("BIND_PORT", "8082"))
 MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "200"))
 
 DAV_ROOT = f"{NC_HOST}/remote.php/dav/files/{quote(NC_USER)}/"

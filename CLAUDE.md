@@ -29,8 +29,9 @@ See [`docs/architecture.md`](docs/architecture.md).
   unit tests.
 
 ## Deployment
-See [`docs/deployment.md`](docs/deployment.md). Currently deployed via
-Nixpacks, not the org's standard LXC/VPS + systemd setup.
+See [`docs/deployment.md`](docs/deployment.md). Deployed through
+[remote-mcp-manager](https://github.com/Dasemu/remote-mcp-manager) (Nixpacks build, injects `HOST`/`PORT`,
+authenticated `/mcp/<slug>` proxy), not the org's standard LXC/VPS + systemd setup.
 
 ## Gotchas
 - `NEXTCLOUD_HOST`, `NEXTCLOUD_USERNAME`, `NEXTCLOUD_PASSWORD` are required

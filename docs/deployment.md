@@ -1,16 +1,12 @@
 # Deployment
 
-The repo currently ships a `nixpacks.toml` (`python server.py`), i.e. it is
-built/run through Nixpacks rather than this org's standard LXC/VPS + systemd
-setup.
+The supported deployment is [remote-mcp-manager](https://github.com/Dasemu/remote-mcp-manager):
+install this repo from its URL, set `NEXTCLOUD_HOST`, `NEXTCLOUD_USERNAME` and
+`NEXTCLOUD_PASSWORD`, and the manager builds it with Nixpacks (`nixpacks.toml`:
+`python server.py`), injects `HOST`/`PORT` and serves it at an authenticated
+`/mcp/<slug>` URL. The server has no authentication of its own.
 
-This does not yet follow the `web-deploy` standard. Missing pieces, if the
-deployment target is ever moved to an LXC/VPS:
+Standalone runs (`python server.py`) listen on `127.0.0.1:8082` by default;
+override with `HOST`/`PORT` (or `BIND_HOST`/`BIND_PORT`).
 
-- A systemd unit file to run `server.py` as a service.
-- An idempotent `scripts/update.sh` (pull, install deps, restart).
-- An authenticated HTTP endpoint that triggers the update script (token auth,
-  single-flight, status, rate limiting).
-
-Until then, deploy via whatever platform consumes `nixpacks.toml` and set the
-environment variables listed in `.env.example`.
+This does not follow the org's LXC/VPS + systemd `web-deploy` standard, on purpose.
