@@ -27,3 +27,14 @@ Add a function decorated with `@mcp.tool()`; its docstring becomes the tool
 description shown to the agent. Keep request/response shaping (XML/vCard/
 iCalendar parsing) in a private helper near the existing `_parse_*` /
 `_summarize_*` functions so tools stay thin.
+
+## File transfers (MCP files extension)
+
+`file_transfer.py` implements the experimental `io.modelcontextprotocol/files` extension on top of `mcp` 2.4 (the server advertises `upload` in `capabilities.extensions`).
+
+- `save_uploaded_file(path, file)`: file upload from Claude. The first call returns an `input_required` result with an upload target (`$MCP_PUBLIC_URL/files/<random id>`, `PUT`, `credentials: "omit"`); the second call, carrying `requestState`, checks size and digest of the staged file and writes it to Nextcloud with a WebDAV `PUT`.
+- `fetch_file(path)`: file download to Claude. Streams the file into the staging directory and returns a download target in the result `_meta`.
+- The existing `upload_file` / `download_file` (URL or base64) are unchanged and remain the fallback for clients without the extension.
+- `GET`/`PUT /files/<id>` are the only HTTP routes of the server besides `/mcp`. The id is the credential (random, single use for uploads, one hour). remote-mcp-manager forwards exactly that path.
+- Config: `MCP_PUBLIC_URL` (set by the manager; use the public `https://host` of the server when running standalone) and optional `FILE_STAGING_DIR` (default `$TMPDIR/mcp-files`). Staged files are deleted after use or after an hour.
+- Claude only transfers files for connectors added from its Connectors Directory whose file hosts Anthropic approved.

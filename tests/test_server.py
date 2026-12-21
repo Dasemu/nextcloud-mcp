@@ -71,3 +71,36 @@ class FileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadedFileTests(unittest.TestCase):
+    """save_uploaded_file: first call asks for an upload, second call writes the staged bytes to Nextcloud."""
+
+    patch = FileTests.patch
+
+    def setUp(self):
+        self.seen = []
+
+    def test_two_call_upload_puts_staged_bytes(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        import file_transfer as ft
+
+        os.environ["MCP_PUBLIC_URL"] = "https://mcp.example.com/mcp/nc"
+        with tempfile.TemporaryDirectory() as tmp:
+            server.files = ft.FileStore(directory=Path(tmp))
+            caps = SimpleNamespace(extensions={ft.FILES: {"upload": {}}})
+            file = {"id": "f1", "name": "r.pdf", "mimeType": "application/pdf", "size": 4}
+            first = server.save_uploaded_file("/Docs/r.pdf", file, SimpleNamespace(client_capabilities=caps, request_state=None))
+            upload_id = first.request_state
+            staged = Path(tmp) / f"up-{upload_id}"
+            staged.write_bytes(b"%PDF")
+            server.files.uploads[upload_id].received = True
+            with self.patch(lambda r: httpx.Response(201)):
+                out = server.save_uploaded_file("/Docs/r.pdf", file, SimpleNamespace(client_capabilities=caps, request_state=upload_id))
+            self.assertEqual(out, "Saved 4 bytes to /Docs/r.pdf")
+            put = [s for s in self.seen if s[0] == "PUT"][-1]
+            self.assertEqual((put[3], put[4]), (b"%PDF", "application/pdf"))
+            self.assertFalse(staged.exists())
