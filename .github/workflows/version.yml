@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   bump:
-    if: ${{ github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]') }}
+    if: ${{ github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]') && !startsWith(github.event.head_commit.message, 'chore(release):') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +52,11 @@ jobs:
       - name: Commit and tag
         run: |
           git add VERSION
-          git commit -m "chore(release): v${{ steps.bump.outputs.version }} [skip ci]"
+          # The development bump must run CI: it becomes the head of the release PR,
+          # which needs the required check on that exact commit.
+          suffix=""
+          if [ "${{ github.ref_name }}" = "main" ]; then suffix=" [skip ci]"; fi
+          git commit -m "chore(release): v${{ steps.bump.outputs.version }}$suffix"
           git push origin HEAD:${{ github.ref_name }}
 
       - name: Merge main back into development
