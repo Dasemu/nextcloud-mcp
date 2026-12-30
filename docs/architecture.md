@@ -11,7 +11,10 @@
 - **Calendars**: CalDAV under `/remote.php/dav/calendars/{user}/`. Events and
   tasks (VTODO) are built/parsed with `vobject`. `list_events` uses a
   server-side `calendar-query` with `c:expand` so recurring events come back
-  as individual occurrences.
+  as individual occurrences. `create_events`, `update_events` and
+  `delete_events` handle up to 100 events per call over one connection and
+  report success or failure per item (not transactional). Events are addressed
+  by UID: `<uid>.ics` first, then a UID query for objects named otherwise.
 - **Address books**: CardDAV under `/remote.php/dav/addressbooks/users/{user}/`,
   contacts as vCards via `vobject`.
 - **Talk**: Nextcloud Talk's OCS Spreed API (`/ocs/v2.php/apps/spreed/api/`)
