@@ -69,5 +69,138 @@ class FileTests(unittest.TestCase):
         self.assertEqual(out["direct_url"], "https://cloud.example.com/s/AbC/download")
 
 
+class UploadedFileTests(unittest.TestCase):
+    """save_uploaded_file: first call asks for an upload, second call writes the staged bytes to Nextcloud."""
+
+    patch = FileTests.patch
+
+    def setUp(self):
+        self.seen = []
+
+    def test_two_call_upload_puts_staged_bytes(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        import file_transfer as ft
+
+        os.environ["MCP_PUBLIC_URL"] = "https://mcp.example.com/mcp/nc"
+        with tempfile.TemporaryDirectory() as tmp:
+            server.files = ft.FileStore(directory=Path(tmp))
+            caps = SimpleNamespace(extensions={ft.FILES: {"upload": {}}})
+            file = {"id": "f1", "name": "r.pdf", "mimeType": "application/pdf", "size": 4}
+            first = server.save_uploaded_file("/Docs/r.pdf", file, SimpleNamespace(client_capabilities=caps, request_state=None))
+            upload_id = first.request_state
+            staged = Path(tmp) / f"up-{upload_id}"
+            staged.write_bytes(b"%PDF")
+            server.files.uploads[upload_id].received = True
+            with self.patch(lambda r: httpx.Response(201)):
+                out = server.save_uploaded_file("/Docs/r.pdf", file, SimpleNamespace(client_capabilities=caps, request_state=upload_id))
+            self.assertEqual(out, "Saved 4 bytes to /Docs/r.pdf")
+            put = [s for s in self.seen if s[0] == "PUT"][-1]
+            self.assertEqual((put[3], put[4]), (b"%PDF", "application/pdf"))
+            self.assertFalse(staged.exists())
+
+
+class LinkUploadTests(unittest.TestCase):
+    patch = FileTests.patch
+
+    def setUp(self):
+        self.seen = []
+
+    def test_upload_file_takes_an_upload_id(self):
+        import tempfile
+        from pathlib import Path
+
+        import file_transfer as ft
+
+        os.environ["MCP_PUBLIC_URL"] = "https://mcp.example.com/mcp/nc"
+        with tempfile.TemporaryDirectory() as tmp:
+            server.files = ft.FileStore(directory=Path(tmp))
+            info = server.create_upload_url()
+            self.assertTrue(info["upload_url"].startswith("https://mcp.example.com/mcp/nc/files/"))
+            (Path(tmp) / f"up-{info['upload_id']}").write_bytes(b"data")
+            server.files.uploads[info["upload_id"]].received = True
+            with self.patch(lambda r: httpx.Response(201)):
+                out = server.upload_file("/Docs/a.bin", upload_id=info["upload_id"])
+            self.assertEqual(out["size"], 4)
+            put = [s for s in self.seen if s[0] == "PUT"][-1]
+            self.assertEqual(put[3], b"data")
+
+
+class CalendarBatchTests(unittest.TestCase):
+    patch = FileTests.patch
+
+    CAL = "/remote.php/dav/calendars/bot/personal/"
+
+    def setUp(self):
+        self.seen = []
+
+    def ics(self, uid, start="DTSTART:20270110T100000Z", end="DTEND:20270110T110000Z"):
+        return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+                f"UID:{uid}\r\nSUMMARY:Old\r\n{start}\r\n{end}\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n")
+
+    def report(self, uid, name):
+        return httpx.Response(207, text=(
+            '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            f"<d:response><d:href>{self.CAL}{name}</d:href><d:propstat><d:prop>"
+            f"<c:calendar-data>{self.ics(uid)}</c:calendar-data>"
+            "</d:prop></d:propstat></d:response></d:multistatus>"))
+
+    def test_create_events_reports_each_result(self):
+        def handler(r):
+            return httpx.Response(500 if b"SUMMARY:Bad" in r.content else 201)
+        events = [server.NewEvent(summary=s, start="2027-01-10", end="2027-01-11", all_day=True)
+                  for s in ("One", "Bad", "Two")]
+        with self.patch(handler):
+            out = server.create_events("personal", events)
+        self.assertEqual((out["succeeded"], out["failed"]), (2, 1))
+        self.assertEqual([r["ok"] for r in out["results"]], [True, False, True])
+        self.assertEqual(len({s[2] for s in self.seen}), 3)
+
+    def test_batch_size_is_limited(self):
+        with self.assertRaises(ValueError):
+            server.delete_events("personal", [])
+        with self.assertRaises(ValueError):
+            server.delete_events("personal", [str(i) for i in range(101)])
+
+    def test_delete_events_resolves_other_file_names_and_dedupes(self):
+        def handler(r):
+            if r.method == "REPORT":
+                return self.report("web-uid", "ABC.ics") if b">web-uid<" in r.content else httpx.Response(
+                    207, text='<d:multistatus xmlns:d="DAV:"/>')
+            return httpx.Response(204 if r.url.path.endswith(("/mine.ics", "/ABC.ics")) else 404)
+        with self.patch(handler):
+            out = server.delete_events("personal", ["mine", "web-uid", "mine", "gone"])
+        self.assertEqual([(r["uid"] if r["ok"] else None) for r in out["results"]], ["mine", "web-uid", None])
+        self.assertIn("No event with uid gone", out["results"][2]["error"])
+        self.assertIn(("DELETE", self.CAL + "ABC.ics"), [(s[0], s[2]) for s in self.seen])
+
+    def test_partial_uid_match_is_not_deleted(self):
+        def handler(r):
+            if r.method == "REPORT":
+                return self.report("abc-long", "X.ics")
+            return httpx.Response(404)
+        with self.patch(handler):
+            out = server.delete_events("personal", ["abc"])
+        self.assertEqual(out["failed"], 1)
+        self.assertNotIn(self.CAL + "X.ics", [s[2] for s in self.seen])
+
+    def test_update_events_keeps_all_day(self):
+        def handler(r):
+            if r.method == "GET":
+                return httpx.Response(200, text=self.ics(
+                    "u1", "DTSTART;VALUE=DATE:20270110", "DTEND;VALUE=DATE:20270111"))
+            return httpx.Response(204)
+        with self.patch(handler):
+            out = server.update_events("personal", [server.EventChanges(
+                uid="u1", summary="New", start="2027-02-01", end="2027-02-02")])
+        self.assertEqual(out["succeeded"], 1)
+        body = self.seen[-1][3]
+        self.assertIn(b"SUMMARY:New", body)
+        self.assertIn(b"DTSTART;VALUE=DATE:20270201", body)
+
+
 if __name__ == "__main__":
     unittest.main()
