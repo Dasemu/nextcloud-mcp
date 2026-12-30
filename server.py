@@ -5,10 +5,12 @@ import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from urllib.parse import quote, unquote, urljoin
+from xml.sax.saxutils import escape
 
 import httpx
 import vobject
 from mcp.server.mcpserver import Context, MCPServer
+from pydantic import BaseModel, ConfigDict
 from mcp_types import CallToolResult
 from vobject.icalendar import utc as ICAL_UTC
 
@@ -21,6 +23,7 @@ NC_PASS = os.environ["NEXTCLOUD_PASSWORD"]
 BIND_HOST = os.environ.get("HOST") or os.environ.get("BIND_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("PORT") or os.environ.get("BIND_PORT", "8082"))
 MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "200"))
+MAX_BATCH_EVENTS = 100
 
 DAV_ROOT = f"{NC_HOST}/remote.php/dav/files/{quote(NC_USER)}/"
 CALDAV_ROOT = f"{NC_HOST}/remote.php/dav/calendars/{quote(NC_USER)}/"
@@ -534,29 +537,54 @@ def list_events(calendar: str, start: str, end: str) -> list[dict]:
     return _parse_expanded_events(r.text)
 
 
-@mcp.tool()
-def get_event(calendar: str, uid: str) -> dict:
-    """Get full details (including description) of a calendar event by uid."""
-    with _client() as c:
-        r = c.get(_event_url(calendar, uid))
-        r.raise_for_status()
-    ev = vobject.readOne(r.text).vevent
-    return {
-        "uid": uid,
-        "summary": ev.summary.value if hasattr(ev, "summary") else None,
-        "start": _fmt_dt(ev.dtstart.value) if hasattr(ev, "dtstart") else None,
-        "end": _fmt_dt(ev.dtend.value) if hasattr(ev, "dtend") else None,
-        "location": ev.location.value if hasattr(ev, "location") else None,
-        "description": ev.description.value if hasattr(ev, "description") else None,
-    }
+def _find_event_url(c: httpx.Client, calendar: str, uid: str) -> str:
+    """Find an event's URL by UID, for objects whose file name is not <uid>.ics
+    (the Nextcloud web app and other clients name them independently)."""
+    body = f"""<?xml version="1.0"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><c:calendar-data/></d:prop>
+  <c:filter>
+    <c:comp-filter name="VCALENDAR">
+      <c:comp-filter name="VEVENT">
+        <c:prop-filter name="UID">
+          <c:text-match collation="i;octet">{escape(uid)}</c:text-match>
+        </c:prop-filter>
+      </c:comp-filter>
+    </c:comp-filter>
+  </c:filter>
+</c:calendar-query>"""
+    url = urljoin(CALDAV_ROOT, quote(calendar.strip("/")) + "/")
+    r = c.request("REPORT", url, content=body,
+                  headers={"Depth": "1", "Content-Type": "application/xml"})
+    r.raise_for_status()
+    # text-match is a substring match, so check the UID of each result.
+    for resp in ET.fromstring(r.text).findall(f"{DAV_NS}response"):
+        data = resp.findtext(f".//{CALDAV_NS}calendar-data")
+        events = getattr(vobject.readOne(data), "vevent_list", []) if data else []
+        if any(hasattr(ev, "uid") and ev.uid.value == uid for ev in events):
+            return urljoin(CALDAV_ROOT, resp.findtext(f"{DAV_NS}href"))
+    raise ValueError(f"No event with uid {uid} in calendar {calendar}")
 
 
-@mcp.tool()
-def create_event(calendar: str, summary: str, start: str, end: str,
+def _fetch_event(c: httpx.Client, calendar: str, uid: str) -> tuple[str, str]:
+    """Return (url, iCalendar text) of an event."""
+    url = _event_url(calendar, uid)
+    r = c.get(url)
+    if r.status_code == 404:
+        url = _find_event_url(c, calendar, uid)
+        r = c.get(url)
+    r.raise_for_status()
+    return url, r.text
+
+
+def _master_event(cal):
+    """The series itself, not one of its overridden occurrences."""
+    return next((ev for ev in cal.vevent_list if not hasattr(ev, "recurrence_id")), cal.vevent)
+
+
+def _create_event(c: httpx.Client, calendar: str, summary: str, start: str, end: str,
                   location: str | None = None, description: str | None = None,
                   all_day: bool = False) -> dict:
-    """Create an event in a Nextcloud calendar. start/end are ISO date ('2026-08-20')
-    or datetime ('2026-08-20T10:00:00') strings; set all_day=True for whole-day events."""
     uid = str(uuid.uuid4())
     cal = vobject.iCalendar()
     ev = cal.add("vevent")
@@ -573,46 +601,155 @@ def create_event(calendar: str, summary: str, start: str, end: str,
         ev.add("location").value = location
     if description:
         ev.add("description").value = description
-    with _client() as c:
-        r = c.put(_event_url(calendar, uid), content=cal.serialize().encode("utf-8"),
-                   headers={"Content-Type": "text/calendar; charset=utf-8"})
-        r.raise_for_status()
+    r = c.put(_event_url(calendar, uid), content=cal.serialize().encode("utf-8"),
+              headers={"Content-Type": "text/calendar; charset=utf-8"})
+    r.raise_for_status()
     return {"uid": uid, "summary": summary, "start": start, "end": end}
+
+
+def _update_event(c: httpx.Client, calendar: str, uid: str, summary: str | None = None,
+                  start: str | None = None, end: str | None = None,
+                  location: str | None = None, description: str | None = None) -> dict:
+    url, text = _fetch_event(c, calendar, uid)
+    cal = vobject.readOne(text)
+    ev = _master_event(cal)
+    if summary is not None:
+        _set_field(ev, "summary", summary)
+    for name, value in (("dtstart", start), ("dtend", end)):
+        if value is None:
+            continue
+        parsed = _parse_dt(value)
+        # A date without time keeps an all-day event all-day.
+        current = getattr(ev, name, None)
+        if current is not None and not isinstance(current.value, datetime) and "T" not in value:
+            parsed = parsed.date()
+        _set_field(ev, name, parsed)
+    if location is not None:
+        _set_field(ev, "location", location)
+    if description is not None:
+        _set_field(ev, "description", description)
+    r = c.put(url, content=cal.serialize().encode("utf-8"),
+              headers={"Content-Type": "text/calendar; charset=utf-8"})
+    r.raise_for_status()
+    return {"uid": uid, "updated": True}
+
+
+def _delete_event(c: httpx.Client, calendar: str, uid: str) -> dict:
+    r = c.delete(_event_url(calendar, uid))
+    if r.status_code == 404:
+        r = c.delete(_find_event_url(c, calendar, uid))
+    r.raise_for_status()
+    return {"uid": uid, "deleted": True}
+
+
+def _run_batch(items: list, apply) -> dict:
+    """Apply an operation to every item over one connection. A failure does not
+    stop the rest; each result carries the item's position in the request."""
+    if not items:
+        raise ValueError("The list is empty")
+    if len(items) > MAX_BATCH_EVENTS:
+        raise ValueError(f"Too many items ({len(items)} > {MAX_BATCH_EVENTS}); split the request")
+    results = []
+    with _client() as c:
+        for index, item in enumerate(items):
+            try:
+                results.append({"index": index, "ok": True, **apply(c, item)})
+            except Exception as e:  # reported per item, the batch goes on
+                results.append({"index": index, "ok": False, "error": str(e)})
+    failed = sum(not r["ok"] for r in results)
+    return {"succeeded": len(results) - failed, "failed": failed, "results": results}
+
+
+class NewEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    start: str
+    end: str
+    location: str | None = None
+    description: str | None = None
+    all_day: bool = False
+
+
+class EventChanges(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    uid: str
+    summary: str | None = None
+    start: str | None = None
+    end: str | None = None
+    location: str | None = None
+    description: str | None = None
+
+
+@mcp.tool()
+def get_event(calendar: str, uid: str) -> dict:
+    """Get full details (including description) of a calendar event by uid."""
+    with _client() as c:
+        _, text = _fetch_event(c, calendar, uid)
+    ev = _master_event(vobject.readOne(text))
+    return {
+        "uid": uid,
+        "summary": ev.summary.value if hasattr(ev, "summary") else None,
+        "start": _fmt_dt(ev.dtstart.value) if hasattr(ev, "dtstart") else None,
+        "end": _fmt_dt(ev.dtend.value) if hasattr(ev, "dtend") else None,
+        "location": ev.location.value if hasattr(ev, "location") else None,
+        "description": ev.description.value if hasattr(ev, "description") else None,
+    }
+
+
+@mcp.tool()
+def create_event(calendar: str, summary: str, start: str, end: str,
+                  location: str | None = None, description: str | None = None,
+                  all_day: bool = False) -> dict:
+    """Create an event in a Nextcloud calendar. start/end are ISO date ('2026-08-20')
+    or datetime ('2026-08-20T10:00:00') strings; set all_day=True for whole-day events
+    (end is exclusive: a one-day event ends the next day)."""
+    with _client() as c:
+        return _create_event(c, calendar, summary, start, end, location, description, all_day)
+
+
+@mcp.tool()
+def create_events(calendar: str, events: list[NewEvent]) -> dict:
+    """Create several events (up to 100) in one call; prefer it over repeating create_event.
+    Each event takes the same fields as create_event. A failed event does not stop the
+    others: check each result and retry only the failed ones, or you will duplicate events."""
+    return _run_batch(events, lambda c, e: _create_event(c, calendar, **e.model_dump()))
 
 
 @mcp.tool()
 def update_event(calendar: str, uid: str, summary: str | None = None, start: str | None = None,
                   end: str | None = None, location: str | None = None,
                   description: str | None = None) -> dict:
-    """Update fields of an existing calendar event. Only the fields passed are changed."""
+    """Update fields of an existing calendar event. Only the fields passed are changed.
+    For a recurring event this changes the whole series."""
     with _client() as c:
-        r = c.get(_event_url(calendar, uid))
-        r.raise_for_status()
-        cal = vobject.readOne(r.text)
-        ev = cal.vevent
-        if summary is not None:
-            _set_field(ev, "summary", summary)
-        if start is not None:
-            _set_field(ev, "dtstart", _parse_dt(start))
-        if end is not None:
-            _set_field(ev, "dtend", _parse_dt(end))
-        if location is not None:
-            _set_field(ev, "location", location)
-        if description is not None:
-            _set_field(ev, "description", description)
-        r2 = c.put(_event_url(calendar, uid), content=cal.serialize().encode("utf-8"),
-                    headers={"Content-Type": "text/calendar; charset=utf-8"})
-        r2.raise_for_status()
-    return {"uid": uid, "updated": True}
+        return _update_event(c, calendar, uid, summary, start, end, location, description)
+
+
+@mcp.tool()
+def update_events(calendar: str, updates: list[EventChanges]) -> dict:
+    """Update several events (up to 100) in one call. Each item has the uid plus only the
+    fields to change. Recurring events are changed as a whole series. A failed item does
+    not stop the others."""
+    return _run_batch(updates, lambda c, u: _update_event(c, calendar, **u.model_dump()))
 
 
 @mcp.tool()
 def delete_event(calendar: str, uid: str) -> str:
-    """Delete a calendar event by uid."""
+    """Delete a calendar event by uid. For a recurring event this deletes the whole series."""
     with _client() as c:
-        r = c.delete(_event_url(calendar, uid))
-        r.raise_for_status()
+        _delete_event(c, calendar, uid)
     return f"Deleted event {uid}"
+
+
+@mcp.tool()
+def delete_events(calendar: str, uids: list[str]) -> dict:
+    """Delete several events (up to 100) in one call, by uid (get them with list_events).
+    Deleting a recurring event's uid deletes the whole series, not one occurrence.
+    A failed uid does not stop the others."""
+    unique = list(dict.fromkeys(uids))  # expanded occurrences repeat the uid
+    return _run_batch(unique, lambda c, uid: _delete_event(c, calendar, uid))
 
 
 @mcp.tool()
